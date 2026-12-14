@@ -61,6 +61,8 @@ python3 /skills/weekly-skill/scripts/make_plot.py \
 
 平台预算 64 次模型请求 / 900 秒 / 16384 tokens。本脚本单案例典型耗时 < 2 秒（600 dpi 光栅化含在内），整条链路无网络、无第三方库、无随机、不读时钟。
 
+**位图不阻断交付**（沙箱里转换器可能不存在、可能挂死）：`figure.svg` 与 `result.json` 在导位图**之前**已落盘，随后位图阶段有硬预算——总 60 秒、单个转换器最长 15 秒，超时即跳到下一个，全失败则用包内光栅器；若仍失败只把 `status` 降为 `partial` 并写进 `uncertainty`，四件产物里除 `figure.png` 外照样齐全。
+
 ---
 
 ## 2. 输入契约
@@ -286,6 +288,8 @@ python3 /skills/weekly-skill/scripts/make_plot.py raw.csv design.json /app/outpu
 | 声明了但数据里没有的条件 | 跳过该条件，`notes` 记录 |
 | 同一案例重复运行 | 四件产物逐字节相同（无随机、无时间戳、字典键排序输出） |
 | 位图光栅化失败 | 主流程继续，`status=partial`，`evidence.bitmap_ok=false`，`uncertainty` 带原因 |
+| 转换器不存在或挂死 | `shutil.which` 先跳过不存在的；存在的每次最多 15 秒、全阶段最多 60 秒；超时不计为失败原因以外的后果，直接转内置光栅器，`figure.svg` 与 `result.json` 早已落盘 |
+| 进程被外部超时杀掉 | 不可能导致「零产物」：首次落盘发生在位图阶段之前，此时 `result.json` 已含各组 n / 均值 / 置信区间 |
 | 输出目录不存在 | 自己 `makedirs`；建不了则退出码 2 并在 stderr 说明 |
 
 ---
