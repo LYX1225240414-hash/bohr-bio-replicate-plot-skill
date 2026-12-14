@@ -1,0 +1,21 @@
+{
+  "case_id": "case_mini",
+  "value_column": "od600",
+  "group_column": "condition",
+  "subject_column": "sample_id",
+  "replicate_column": "tech_rep",
+  "paired": true,
+  "error_bar": "95% CI",
+  "scale": "linear",
+  "width_mm": 85,
+  "dpi": 600,
+  "ylabel": "OD600 (a.u.)",
+  "xlabel": "Condition",
+  "output_contract": {
+    "outputs": {
+      "figure": "figure.svg",
+      "bitmap": "figure.png",
+      "caption": "caption.txt"
+    }
+  }
+}
