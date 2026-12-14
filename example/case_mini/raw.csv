@@ -1,0 +1,46 @@
+condition,sample_id,tech_rep,od600
+Vehicle,S1,1,12.09
+Vehicle,S1,2,12.4
+Vehicle,S1,3,12.78
+Vehicle,S2,1,13.35
+Vehicle,S2,2,12.7
+Vehicle,S2,3,13.19
+Vehicle,S3,1,11.69
+Vehicle,S3,2,12.12
+Vehicle,S3,3,11.56
+Vehicle,S4,1,14.56
+Vehicle,S4,2,14.06
+Vehicle,S4,3,14.0
+Vehicle,S5,1,12.63
+Vehicle,S5,2,13.08
+Vehicle,S5,3,13.04
+Drug A,S1,1,18.29
+Drug A,S1,2,18.6
+Drug A,S1,3,18.98
+Drug A,S2,1,21.45
+Drug A,S2,2,20.8
+Drug A,S2,3,21.29
+Drug A,S3,1,17.29
+Drug A,S3,2,17.71
+Drug A,S3,3,NA
+Drug A,S4,1,23.16
+Drug A,S4,2,22.66
+Drug A,S4,3,22.6
+Drug A,S5,1,19.63
+Drug A,S5,2,20.08
+Drug A,S5,3,20.04
+Drug A+B,S1,1,9.49
+Drug A+B,S1,2,9.8
+Drug A+B,S1,3,10.18
+Drug A+B,S2,1,10.85
+Drug A+B,S2,2,10.2
+Drug A+B,S2,3,10.69
+Drug A+B,S3,1,8.99
+Drug A+B,S3,2,9.41
+Drug A+B,S3,3,8.86
+Drug A+B,S4,1,11.76
+Drug A+B,S4,2,11.27
+Drug A+B,S4,3,11.2
+Drug A+B,S5,1,9.93
+Drug A+B,S5,2,10.38
+Drug A+B,S5,3,10.33
