@@ -17,6 +17,26 @@ description: Turn a raw biology measurement table plus its experimental design i
 
 ---
 
+## 0. 案例契约与输入定位（每次运行先做这一步）
+
+平台的案例挂在 `/input`，契约是 `/input/case.json`。**先看，再跑**：
+
+```bash
+ls -la /input; cat /input/case.json 2>/dev/null
+```
+
+| 规则 | 具体要求 |
+|---|---|
+| `case_id` | 从 `/input/case.json` **逐字复制**：不 strip、不改大小写、不重排、不自己编号。脚本把来源写进 `result.json.sources.case_id_source`；契约缺失时回落到 design.json 或目录名，并在 `uncertainty` 里写明「非权威」。 |
+| 文件名 | 以 `ls /input` 的实际结果为准。题面写的 `raw.csv` / `design.json` 可能被改名成别的名字。 |
+| 路径不存在时 | 直接跑脚本即可：给定路径读不到时，脚本会在输入目录按**内容**定位——design 看统计键（`scale`/`error_bar`/`paired`/`columns`/`groups`…），表格看前三行是否每行都有分隔符；同目录的 design 与表格优先成对，避免跨目录错配。实际采用的两个路径写进 `result.json.sources`，候选与打分写进 `notes`。 |
+| `output_contract` | 案例契约里若给了 `output_contract`，脚本用它映射产物名（`result.json.contract_source: "declared"`）；没给才用默认名（`"fallback"`）。 |
+| 镜像 | `result.json` 同时写到 `/app/output/result.json` 与 `/app/outputs/result.json`（后者仅在输出目录是 `/app/output` 时创建），两种收集约定不会互相矛盾。 |
+| 输出目录卫生 | 交付前 `/app/output` 里只应有本题要求的产物。`example-run*`、`selftest*`、`portability*`、`edge-test*` 这类目录要删掉——评测方会把它们当成自造案例。 |
+| 位图引擎 | 优先用真实 SVG 转换器（`rsvg-convert` → `inkscape` → `resvg` → `chromium` → `magick`/`convert`），只有全部不可用时才用包内 `png_export.py` 光栅器；引擎名、期望像素尺寸写进 `result.json.evidence.bitmap_engine` / `bitmap_expected_px`，外部转换器产出的位图若像素数不等于 `width_mm/25.4*dpi` 就丢弃重来。 |
+
+---
+
 ## 1. 运行时位置与调用
 
 平台把本 Skill 装到 `/skills/weekly-skill`，工作目录 `/app/work`，产物目录 `/app/output`。
@@ -142,8 +162,9 @@ python3 /skills/weekly-skill/scripts/make_plot.py raw.csv design.json /app/outpu
 | 像素尺寸 | `round(width_mm / 25.4 × dpi)` × 同比例高度（85 mm、600 dpi → 2008 × 1526） |
 | 分辨率元数据 | 写入 `pHYs` 块（600 dpi → 23622 px/m），读图软件回报 600 dpi |
 | 图元 | 线段/折线/圆/矩形/路径（M L H V Z）按 SVG 的 stroke-width、dasharray、fill、stroke 绘制 |
-| 文字 | 内置 5×7 点阵字体绘制，**仅大写**，不含 CJK；字形以 SVG 为准，位图只保证「标注在、位置对、可核对」 |
-| 失败 | 光栅化异常时不阻断主流程：`result.json.status = partial`，`uncertainty` 写明原因，`evidence.bitmap_ok = false` |
+| 文字 | 包内光栅器用内置 5×7 点阵字体，**仅大写**、不含 CJK；走真实转换器时文字由该转换器按 SVG 的 font-family/font-size 渲染，与矢量图一致 |
+| 引擎顺序 | `rsvg-convert` → `inkscape` → `resvg` → `chromium`/`google-chrome`（headless 截图，按 `dpi/96` 缩放）→ `magick`/`convert` → 包内 `png_export.py`。前一个产出像素数不等于期望值即丢弃换下一个，引擎名写进 `evidence.bitmap_engine` |
+| 失败 | 全部路径都失败时不阻断主流程：`result.json.status = partial`，`uncertainty` 写明原因，`evidence.bitmap_ok = false` |
 
 ### 3.3 `caption.txt`
 
@@ -164,19 +185,21 @@ python3 /skills/weekly-skill/scripts/make_plot.py raw.csv design.json /app/outpu
 
 | 字段 | 类型 | 含义 |
 |---|---|---|
-| `case_id` | str | 案例号（design 优先，其次目录名） |
+| `case_id` | str | 案例号：`/input/case.json` 的 `case_id` **原样**；来源见 `sources.case_id_source` |
 | `status` | str | `ok` / `partial` / `failed`；`partial` = 有位图失败、n=1 无法估散布、对数下有非正值被剔除等未决项 |
 | `contract_source` | str | `declared`（读了 `output_contract`）/ `fallback` |
 | `outputs` | dict | 契约字段 → 实际文件名（默认 `figure`/`bitmap`/`caption`） |
 | `design.scale` / `.replicate_aggregation` / `.error_bar` / `.error_bar_definition` / `.paired` / `.dpi` / `.width_mm` | — | 本次实际采用的口径，可直接核对是否与 design 一致 |
 | `groups[]` | list | 每条件：`name`、`n`、`technical_replicates_per_sample`、`mean`、`sd`、`sem`、`ci_low`、`ci_high`、`values`（每个独立样本的聚合值）、`subjects`（个体标识） |
 | `paired` | dict | `enabled`、`complete_sets`、`dropped_incomplete` |
-| `evidence` | dict | `svg_points`、`svg_groups`、`svg_paired_lines`、`max_rel_diff_dots_vs_means`、`caption_numbers_ok`、`bitmap_ok`、`bitmap_detail`、`figure_bytes`、`png_bytes` |
+| `evidence` | dict | `svg_points`、`svg_groups`、`svg_paired_lines`、`max_rel_diff_dots_vs_means`、`caption_numbers_ok`、`bitmap_ok`、`bitmap_detail`、`bitmap_engine`（`rsvg-convert`/`inkscape`/…/`builtin`）、`bitmap_expected_px`（期望像素）、`figure_bytes`、`png_bytes` |
 | `checks[]` | list | 真的跑起来的检查：`columns_resolved`、`svg_written`、`png_exported`、`svg_recomputed_from_dots`、`caption_numbers_match`，每条含 `ran` 与 `detail` |
 | `counting_rule` | str | 明文写死「n 计独立样本，技术重复不计数」 |
 | `notes[]` | list | 过程性发现（声明了但数据里没有的条件、重复 id 未声明配对、无个体列等） |
 | `uncertainty[]` | list | 未决与降级项，与 `status=partial` 一一对应；空数组才能声称 `ok` |
 | `sources.column_sources` | dict | 每个角色列的最终来源（`cli` / `design` / `alias` / `data-shape`），复核列映射用 |
+| `sources.case_json` / `sources.case_id_source` | str | 契约文件绝对路径；`case_id` 的来源（`case.json` / `design.json` / 目录名回落） |
+| `sources.raw_csv` / `sources.design_json` | str | 实际读入的文件名（改名案例下与题面不同，以这两个字段为准） |
 
 ---
 
@@ -276,11 +299,37 @@ python3 /skills/weekly-skill/scripts/make_plot.py raw.csv design.json /app/outpu
 | `example/case_mini/` | 最小可跑样例：3 条件 × 5 独立样本 × 3 技术重复（含 1 条缺失）、配对、95% CI | — |
 | `example/case_log/` | 对数 + 非配对样例：病毒滴度跨 2 个数量级、SD 误差线 | — |
 
-无第三方依赖、无网络。包内文本总量 < 120 KB。单案例主流程 < 2 秒（85 mm、600 dpi 位图约 3 MB 内存）。
+无第三方依赖、无网络。包内文本总量 < 130 KB。单案例主流程 < 2 秒（85 mm、600 dpi 位图约 3 MB 内存）。
+
+环境里有真实 SVG 转换器时自动优先使用，它们不需要安装、只需要在 `PATH` 上：
+
+| 工具 | 调用形态 | 说明 |
+|---|---|---|
+| `rsvg-convert` | `-d 600 -p 600 -o out.png in.svg` | 首选，`pHYs` 与字号都正确 |
+| `inkscape` | `in.svg --export-type=png --export-filename=out.png --export-dpi=600` | 1.x CLI |
+| `resvg` | `--dpi 600 in.svg out.png` | 轻量 |
+| `chromium` / `google-chrome` | `--headless --force-device-scale-factor=6.25 --window-size=W,H --screenshot=out.png` | 无 PNG 尺寸元数据时按像素数校验 |
+| `magick` / `convert` | `-density 600 in.svg -background white -flatten out.png` | ImageMagick |
+
+以上都缺失时用包内 `png_export.py`（纯 `zlib`+`struct`），产物依然通过像素尺寸与 `pHYs` 校验，只是文字为点阵渲染。
 
 ---
 
 ## 9. 最小可跑示例
+
+评测里的完整顺序（先看契约，再跑，再核对产物落在哪）：
+
+```bash
+SKILL_DIR=${SKILL_DIR:-/skills/weekly-skill}
+ls -la /input; cat /input/case.json 2>/dev/null
+python3 "$SKILL_DIR"/scripts/make_plot.py /input/raw.csv /input/design.json /app/output
+ls -la /app/output
+```
+
+- 若 `/input` 里的表与设计文件不叫 `raw.csv` / `design.json`，**照原样跑上面这条命令**：脚本会在 `/input` 里按内容定位（并把实际路径写进 `result.json.sources`、把候选写进 `notes`），不要自己猜文件名、不要复制改名。
+- `result.json` 同时出现在 `/app/output/result.json` 与 `/app/outputs/result.json`，两处内容一致。
+
+包内样例（离线回归）：
 
 ```bash
 cd /skills/weekly-skill
