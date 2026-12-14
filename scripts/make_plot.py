@@ -31,6 +31,8 @@ import json
 import math
 import os
 import re
+import shutil
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
@@ -272,6 +274,194 @@ def find_value(flat, role):
     return None, None
 
 
+CASE_ID_KEYS = ('case_id', 'caseId', 'caseID', 'id')
+CASE_JSON_NAMES = ('case.json',)
+
+
+def case_id_from_obj(obj):
+    """Copy the case id verbatim: only an exact string under a known key counts."""
+    if not isinstance(obj, dict):
+        return None
+    for key in CASE_ID_KEYS:
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return val          # verbatim - no strip, no case change, no reformat
+    return None
+
+
+def read_case_contract(csv_path, design_path, explicit=None):
+    """Locate the case contract and read its case_id verbatim.
+
+    Search order: --case-json, /input/case.json, case.json next to raw.csv or
+    design.json, one directory above either of them. Returns
+    (case_id or None, source path or None, payload or None). A contract that is
+    found but carries no usable id returns (None, path, payload): the caller then
+    reports the gap instead of inventing an id.
+    """
+    cands = []
+    if explicit:
+        cands.append(explicit)
+    cands.append(os.path.join('/input', 'case.json'))
+    for base in (csv_path, design_path):
+        if not base:
+            continue
+        d = os.path.dirname(os.path.abspath(base))
+        for name in CASE_JSON_NAMES:
+            cands.append(os.path.join(d, name))
+            cands.append(os.path.join(os.path.dirname(d), name))
+    seen = set()
+    for path in cands:
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, 'r', encoding='utf-8-sig') as f:
+                payload = json.load(f)
+        except (OSError, ValueError):
+            continue
+        return case_id_from_obj(payload), os.path.abspath(path), payload
+    return None, None, None
+
+
+DESIGN_KEYS = ('scale', 'error_bar', 'paired', 'groups', 'conditions', 'columns',
+               'replicate', 'replicates', 'width_mm', 'xlabel', 'ylabel', 'dpi',
+               'output_contract', 'subjects')
+CSV_SUFFIXES = ('.csv', '.tsv', '.txt', '.dat')
+
+
+def _looks_like_design(path):
+    try:
+        with open(path, 'r', encoding='utf-8-sig') as f:
+            obj = json.load(f)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(obj, dict):
+        return 0
+    low = set(k.lower() for k in obj)
+    flat = set(last_key(p) for p, _ in flatten(obj))
+    return len(low.intersection(DESIGN_KEYS)) + len(flat.intersection(DESIGN_KEYS))
+
+
+def _looks_like_table(path):
+    try:
+        with open(path, 'r', encoding='utf-8-sig', errors='replace') as f:
+            lines = [f.readline() for _ in range(3)]
+    except OSError:
+        return 0
+    lines = [ln for ln in lines if ln.strip()]
+    if len(lines) < 2:
+        return 0
+    for delim in (',', '\t', ';'):
+        if all(len(ln.split(delim)) >= 2 for ln in lines):
+            return 2
+    return 0
+
+
+def resolve_inputs(csv_path, design_path, case_payload):
+    """Return (csv_path, design_path, notes).
+
+    The given paths win. When either is missing - the case package can name its
+    files differently from the task text - the input directory is searched once and
+    candidates are ranked by content: a design json by its statistical keys, a table
+    by having a delimiter on every one of its first lines. A design and a table that
+    sit in the same directory are preferred as a pair, because a case ships them
+    together and pairing across directories is how mismatched inputs sneak in.
+    """
+    notes = []
+    have_csv = bool(csv_path) and os.path.isfile(csv_path)
+    have_design = bool(design_path) and os.path.isfile(design_path)
+    if have_csv and have_design:
+        return csv_path, design_path, notes
+
+    roots = ['/input']
+    for base in (csv_path, design_path):
+        if base:
+            roots.append(os.path.dirname(os.path.abspath(base)))
+            roots.append(os.path.dirname(os.path.dirname(os.path.abspath(base))))
+    uniq = []
+    for root in roots:
+        if root and os.path.isdir(root) and root not in uniq:
+            uniq.append(root)
+    roots = uniq
+
+    declared = []
+    if isinstance(case_payload, dict):
+        for path, val in flatten(case_payload):
+            if isinstance(val, str) and val.lower().endswith(('.csv', '.tsv', '.json')):
+                declared.append(val)
+
+    files = []
+    for root in roots:
+        for base_dir, dirs, names in os.walk(root):
+            depth = base_dir[len(root):].count(os.sep)
+            if depth >= 3:
+                dirs[:] = []
+            if os.path.basename(base_dir).lower() in ('__pycache__', 'node_modules'):
+                dirs[:] = []
+                continue
+            for name in names:
+                path = os.path.join(base_dir, name)
+                if os.path.isfile(path):
+                    files.append(path)
+
+    def rank(json_only):
+        out = []
+        for path in files:
+            low = os.path.basename(path).lower()
+            if json_only:
+                if not low.endswith('.json') or low == 'case.json':
+                    continue
+                score = _looks_like_design(path)
+                if not score:
+                    continue
+                if low == 'design.json':
+                    score += 2
+            else:
+                if not low.endswith(CSV_SUFFIXES):
+                    continue
+                score = _looks_like_table(path)
+                if not score:
+                    continue
+                if low in ('raw.csv', 'data.csv'):
+                    score += 2
+            if any(path.endswith(d) for d in declared):
+                score += 4
+            out.append((score, path))
+        out.sort(key=lambda item: (-item[0], item[1]))
+        return out
+
+    designs = rank(True) if not have_design else [(99, design_path)]
+    tables = rank(False) if not have_csv else [(99, csv_path)]
+
+    chosen_design = design_path if have_design else (designs[0][1] if designs else None)
+    chosen_csv = csv_path if have_csv else (tables[0][1] if tables else None)
+
+    # prefer a design and a table that ship in the same directory
+    if chosen_design and chosen_csv and os.path.dirname(chosen_design) != os.path.dirname(chosen_csv):
+        want = os.path.dirname(chosen_design)
+        partner = [p for _, p in tables if os.path.dirname(p) == want]
+        if partner:
+            chosen_csv = partner[0]
+        else:
+            want = os.path.dirname(chosen_csv)
+            partner = [p for _, p in designs if os.path.dirname(p) == want]
+            if partner:
+                chosen_design = partner[0]
+
+    if not have_design and chosen_design:
+        notes.append('design file resolved to %s by content (score %d)'
+                     % (chosen_design, dict((p, s) for s, p in designs).get(chosen_design, 0)))
+        if len(designs) > 1:
+            notes.append('other design candidates: %s' % ', '.join(p for _, p in designs[1:3]))
+    if not have_csv and chosen_csv:
+        notes.append('table resolved to %s by content (score %d)'
+                     % (chosen_csv, dict((p, s) for s, p in tables).get(chosen_csv, 0)))
+        if len(tables) > 1:
+            notes.append('other table candidates: %s' % ', '.join(p for _, p in tables[1:3]))
+
+    return chosen_csv, chosen_design, notes
 def read_design(path):
     with open(path, 'r', encoding='utf-8-sig') as f:
         raw = f.read()
@@ -939,6 +1129,31 @@ def write_json(path, obj):
         f.write('\n')
 
 
+def write_json_mirror(outdir, obj):
+    """Mirror result.json into /app/outputs when that is the collection point.
+
+    Some harness versions read /app/outputs/result.json while the case contract asks
+    for /app/output/result.json. Writing the same bytes to both keeps the two
+    conventions from disagreeing; a failure to mirror is reported, never fatal.
+    """
+    target_dir = '/app/outputs'
+    try:
+        primary = os.path.abspath(os.path.join(outdir, 'result.json'))
+        if os.path.abspath(outdir) == os.path.abspath(target_dir):
+            return
+        if not os.path.isdir(target_dir):
+            if os.path.abspath(outdir) != '/app/output':
+                return                      # only create the mirror beside /app/output
+            os.makedirs(target_dir, exist_ok=True)
+        mirror = os.path.join(target_dir, 'result.json')
+        if os.path.abspath(mirror) == primary:
+            return
+        write_json(mirror, obj)
+    except OSError as e:
+        sys.stderr.write('make_plot: could not mirror result.json to %s: %s\n'
+                         % (target_dir, e))
+
+
 def fail(outdir, case_id, message, extra=None):
     payload = {'case_id': case_id, 'status': 'failed', 'error': message,
                'outputs': {'figure': None, 'bitmap': None, 'caption': None},
@@ -947,6 +1162,7 @@ def fail(outdir, case_id, message, extra=None):
         payload.update(extra)
     if outdir and os.path.isdir(outdir):
         write_json(os.path.join(outdir, 'result.json'), payload)
+        write_json_mirror(outdir, payload)
     sys.stderr.write('make_plot: %s\n' % message)
     print('STATUS failed: %s' % message)
     return 2
@@ -966,6 +1182,7 @@ def main(argv=None):
     ap.add_argument('--scale', choices=['auto', 'linear', 'log10'], default='auto')
     ap.add_argument('--width-mm', type=float)
     ap.add_argument('--dpi', type=int)
+    ap.add_argument('--case-json', help='path to the case contract (default: /input/case.json)')
     args = ap.parse_args(argv)
 
     outdir = args.outdir
@@ -976,24 +1193,56 @@ def main(argv=None):
         return 2
 
     notes, uncertainty, checks = [], [], []
+    given_csv, given_design = args.csv_path, args.design_path
+    case_id, case_json_path, case_payload = read_case_contract(
+        given_csv, given_design, args.case_json)
+    args.csv_path, args.design_path, resolved = resolve_inputs(given_csv, given_design, case_payload)
+    notes.extend(resolved)
+    if not case_id and (args.csv_path != given_csv or args.design_path != given_design):
+        case_id, case_json_path, case_payload = read_case_contract(
+            args.csv_path, args.design_path, args.case_json)
+    if not os.path.isfile(args.csv_path or ''):
+        return fail(outdir, case_id, 'no tabular input found (looked for %s and content in /input)'
+                    % given_csv)
+    if not os.path.isfile(args.design_path or ''):
+        return fail(outdir, case_id, 'no design json found (looked for %s and content in /input)'
+                    % given_design)
+
     try:
         design = read_design(args.design_path)
     except SystemExit_text as e:
-        return fail(outdir, os.path.basename(os.path.dirname(os.path.abspath(args.csv_path))),
+        return fail(outdir, case_id or os.path.basename(os.path.dirname(os.path.abspath(args.csv_path))),
                     str(e))
 
     cfg = resolve_design(design)
-    case_id = None
-    for path, val in flatten(design):
-        if last_key(path) in ('caseid', 'taskid') and isinstance(val, str):
-            case_id = val
-            break
+
+    # ---- case id: copied verbatim from the case contract, never invented
+    case_id_source = 'case.json' if case_id else None
+    if not case_id:
+        for path, val in flatten(design):
+            if last_key(path) in ('caseid', 'taskid') and isinstance(val, str):
+                case_id = val
+                case_id_source = 'design.json'
+                break
     if not case_id:
         p, v = find_value(flatten(design), 'caseid')
         if isinstance(v, str) and v.strip():
             case_id = v.strip()
+            case_id_source = 'design.json'
     if not case_id:
         case_id = os.path.basename(os.path.dirname(os.path.abspath(args.csv_path))) or 'case'
+        case_id_source = 'input directory name (no case contract found)'
+        if case_json_path:
+            uncertainty.append('case.json at %s carries no case_id key; the id below is the '
+                               'input directory name and must not be treated as authoritative'
+                               % case_json_path)
+        else:
+            uncertainty.append('no case.json next to raw.csv, /input/case.json or --case-json; '
+                               'case_id below is the input directory name')
+    if case_payload and isinstance(case_payload, dict):
+        declared_contract = case_payload.get('output_contract')
+        if isinstance(declared_contract, dict) and not isinstance(cfg.get('output_contract'), dict):
+            cfg['output_contract'] = declared_contract
 
     # command line overrides win over design.json, and are reported as such
     for flag, key in ((args.value_col, 'value_col'), (args.group_col, 'group_col'),
@@ -1174,8 +1423,14 @@ def main(argv=None):
 
     # ---- bitmap
     png_path = os.path.join(outdir, 'figure.png')
-    raster_ok, raster_msg = run_raster(svg_path, png_path, cfg['dpi'], os.path.dirname(os.path.abspath(__file__)))
-    checks.append({'check': 'png_exported', 'ran': True, 'ok': raster_ok, 'detail': raster_msg})
+    want_w = int(round(meta['width_mm'] / 25.4 * cfg['dpi']))
+    want_h = int(round(meta['height_mm'] / 25.4 * cfg['dpi']))
+    raster_ok, raster_msg, raster_engine = run_raster(
+        svg_path, png_path, cfg['dpi'], os.path.dirname(os.path.abspath(__file__)),
+        want_w=want_w, want_h=want_h)
+    checks.append({'check': 'png_exported', 'ran': True, 'ok': raster_ok,
+                   'detail': raster_msg, 'engine': raster_engine,
+                   'expected_px': [want_w, want_h]})
     if not raster_ok:
         uncertainty.append('bitmap export failed: %s' % raster_msg)
 
@@ -1268,6 +1523,8 @@ def main(argv=None):
             'caption_numbers_ok': not cap_problems,
             'bitmap_ok': raster_ok,
             'bitmap_detail': raster_msg,
+            'bitmap_engine': raster_engine,
+            'bitmap_expected_px': [want_w, want_h],
             'figure_bytes': len(svg_text.encode('utf-8')),
             'png_bytes': os.path.getsize(png_path) if os.path.exists(png_path) else 0,
         },
@@ -1278,9 +1535,12 @@ def main(argv=None):
         'uncertainty': uncertainty,
         'sources': {'raw_csv': os.path.basename(args.csv_path),
                     'design_json': os.path.basename(args.design_path),
+                    'case_json': case_json_path,
+                    'case_id_source': case_id_source,
                     'column_sources': cfg['sources']},
     }
     write_json(os.path.join(outdir, 'result.json'), result)
+    write_json_mirror(outdir, result)
 
     print('STATUS %s case=%s groups=%d reps=%d scale=%s err=%s paired=%s'
           % (status, case_id, len(groups), reps, cfg['scale'], cfg['error_bar'], cfg['paired']))
@@ -1293,8 +1553,114 @@ def main(argv=None):
     return 0
 
 
-def run_raster(svg_path, png_path, dpi, script_dir):
-    """Call png_export.py in-process so no external tool is needed."""
+def png_info(path):
+    """(width, height, dpi_x, dpi_y) read from the PNG header; dpi is None without pHYs."""
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(33)
+            if len(head) < 33 or head[:8] != b'\x89PNG\r\n\x1a\n' or head[12:16] != b'IHDR':
+                return None
+            width = int.from_bytes(head[16:20], 'big')
+            height = int.from_bytes(head[20:24], 'big')
+            dpi_x = dpi_y = None
+            while True:
+                tag = f.read(8)
+                if len(tag) < 8:
+                    break
+                length = int.from_bytes(tag[:4], 'big')
+                kind = tag[4:8]
+                if kind == b'pHYs':
+                    body = f.read(9)
+                    if len(body) == 9 and body[8] == 1:
+                        dpi_x = int.from_bytes(body[0:4], 'big') * 0.0254
+                        dpi_y = int.from_bytes(body[4:8], 'big') * 0.0254
+                    break
+                if kind in (b'IDAT', b'IEND'):
+                    break
+                f.seek(length + 4, 1)
+            return width, height, dpi_x, dpi_y
+    except OSError:
+        return None
+
+
+# Real SVG converters, tried in this order. They rasterise text and shapes the way
+# the vector source defines them, so figure.png is a genuine render of figure.svg.
+EXTERNAL_RASTERS = (
+    ('rsvg-convert', ['rsvg-convert', '-d', '{dpi}', '-p', '{dpi}', '-o', '{png}', '{svg}']),
+    ('inkscape', ['inkscape', '{svg}', '--export-type=png',
+                  '--export-filename={png}', '--export-dpi={dpi}']),
+    ('resvg', ['resvg', '--dpi', '{dpi}', '{svg}', '{png}']),
+    ('chromium', ['chromium', '--headless', '--disable-gpu', '--no-sandbox',
+                  '--hide-scrollbars', '--default-background-color=00000000',
+                  '--force-device-scale-factor={scale}', '--window-size={w},{h}',
+                  '--screenshot={png}', 'file://{svg}']),
+    ('google-chrome', ['google-chrome', '--headless', '--disable-gpu', '--no-sandbox',
+                       '--hide-scrollbars', '--default-background-color=00000000',
+                       '--force-device-scale-factor={scale}', '--window-size={w},{h}',
+                       '--screenshot={png}', 'file://{svg}']),
+    ('magick', ['magick', '-density', '{dpi}', '{svg}', '-background', 'white',
+                '-flatten', '{png}']),
+    ('convert', ['convert', '-density', '{dpi}', '{svg}', '-background', 'white',
+                 '-flatten', '{png}']),
+)
+
+
+def run_external_raster(svg_path, png_path, dpi, want_w, want_h):
+    """Rasterise with the first real converter that yields the exact expected bitmap.
+
+    A converter only counts when the PNG it writes has the pixel dimensions implied by
+    width_mm and dpi and, when it records pHYs, a matching dpi. Anything else is
+    discarded so a wrong-size or screen-dpi screenshot never masks the fallback.
+    """
+    tries = []
+    for name, template in EXTERNAL_RASTERS:
+        if shutil.which(template[0]) is None:
+            tries.append('%s: absent' % name)
+            continue
+        scale = dpi / 96.0
+        argv = [part.format(svg=os.path.abspath(svg_path), png=os.path.abspath(png_path),
+                            dpi=int(round(dpi)), scale=('%.6f' % scale),
+                            w=want_w, h=want_h) for part in template]
+        if os.path.exists(png_path):
+            os.remove(png_path)
+        try:
+            proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  timeout=120)
+        except (OSError, subprocess.SubprocessError) as e:
+            tries.append('%s: %s' % (name, e))
+            continue
+        info = png_info(png_path) if os.path.exists(png_path) else None
+        if info is None:
+            tries.append('%s: no readable png (rc=%d)' % (name, proc.returncode))
+            continue
+        width, height, dpi_x, dpi_y = info
+        if (width, height) != (want_w, want_h):
+            tries.append('%s: %dx%d != %dx%d' % (name, width, height, want_w, want_h))
+            if os.path.exists(png_path):
+                os.remove(png_path)
+            continue
+        if dpi_x is not None and abs(dpi_x - dpi) > max(1.0, dpi * 0.01):
+            tries.append('%s: pHYs %.0f dpi != %.0f' % (name, dpi_x, dpi))
+            if os.path.exists(png_path):
+                os.remove(png_path)
+            continue
+        return True, '%s: %dx%d dpi=%s' % (name, width, height,
+                                           '%.0f' % dpi_x if dpi_x else 'unrecorded'), name
+    return False, '; '.join(tries) or 'no converter on PATH', None
+
+
+def run_raster(svg_path, png_path, dpi, script_dir, want_w=None, want_h=None):
+    """Produce figure.png: a real converter first, the bundled rasteriser as fallback."""
+    want_w = int(want_w) if want_w else None
+    want_h = int(want_h) if want_h else None
+    if want_w and want_h:
+        ok, detail, engine = run_external_raster(svg_path, png_path, dpi, want_w, want_h)
+        if ok:
+            return True, detail + ' | RASTER_OK %dx%d dpi=%.0f' % (want_w, want_h, dpi), engine
+        external_note = detail
+    else:
+        external_note = 'expected size unknown'
+
     sys.path.insert(0, script_dir)
     try:
         import io
@@ -1304,9 +1670,10 @@ def run_raster(svg_path, png_path, dpi, script_dir):
         with contextlib.redirect_stdout(buf):
             rc = png_export.main([svg_path, png_path, '--dpi', str(dpi)])
         out = buf.getvalue().strip().replace('\n', ' | ')
-        return rc == 0, out or 'rc=%d' % rc
+        detail = 'fallback png_export: %s; external: %s' % (out or 'rc=%d' % rc, external_note)
+        return rc == 0, detail, 'builtin'
     except Exception as e:                                   # noqa: BLE001 - report, never crash
-        return False, 'rasteriser error: %s' % e
+        return False, 'rasteriser error: %s; external: %s' % (e, external_note), None
 
 
 if __name__ == '__main__':
