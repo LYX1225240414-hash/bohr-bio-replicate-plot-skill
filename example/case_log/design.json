@@ -1,0 +1,15 @@
+{
+  "case_id": "case_log",
+  "columns": {
+    "value": "titer",
+    "group": "treatment",
+    "subject": "animal",
+    "replicate": "replicate"
+  },
+  "paired": "no",
+  "error_bar": "SD",
+  "scale": "log10",
+  "width_mm": 85,
+  "ylabel": "Viral titer (PFU/mL)",
+  "xlabel": "Treatment"
+}
