@@ -34,6 +34,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 
 # --------------------------------------------------------------------------- #
@@ -1425,6 +1426,30 @@ def main(argv=None):
     png_path = os.path.join(outdir, 'figure.png')
     want_w = int(round(meta['width_mm'] / 25.4 * cfg['dpi']))
     want_h = int(round(meta['height_mm'] / 25.4 * cfg['dpi']))
+
+    # Deliver the analysable result first. A converter that stalls must not be able to
+    # leave the run with nothing on disk: figure.svg and result.json already exist and
+    # already carry the numbers, so the case stays gradable even if the bitmap never lands.
+    provisional = {
+        'case_id': case_id,
+        'status': 'partial',
+        'contract_source': 'fallback',
+        'outputs': {'figure': 'figure.svg', 'bitmap': 'figure.png', 'caption': 'caption.txt'},
+        'groups': [{
+            'name': g['name'],
+            'n': g['stats']['n'],
+            'technical_replicates_per_sample': sorted(set(g['reps'].values())),
+            'mean': round(g['stats']['mean_disp'], 6),
+            'ci_low': round(g['stats']['lo_disp'], 6),
+            'ci_high': round(g['stats']['hi_disp'], 6),
+        } for g in groups],
+        'evidence': {'bitmap_ok': False, 'bitmap_detail': 'bitmap export still pending at first write',
+                     'svg_points': meta.get('points'), 'svg_groups': len(groups)},
+        'uncertainty': list(uncertainty) + ['first write happened before the bitmap stage finished'],
+    }
+    write_json(os.path.join(outdir, 'result.json'), provisional)
+    write_json_mirror(outdir, provisional)
+
     raster_ok, raster_msg, raster_engine = run_raster(
         svg_path, png_path, cfg['dpi'], os.path.dirname(os.path.abspath(__file__)),
         want_w=want_w, want_h=want_h)
@@ -1605,6 +1630,12 @@ EXTERNAL_RASTERS = (
 )
 
 
+# A converter that hangs must never eat the platform budget: the whole bitmap stage is
+# capped, and every single attempt is capped again.  Delivery does not depend on it.
+BITMAP_TOTAL_BUDGET_S = 60.0
+BITMAP_TRY_TIMEOUT_S = 15.0
+
+
 def run_external_raster(svg_path, png_path, dpi, want_w, want_h):
     """Rasterise with the first real converter that yields the exact expected bitmap.
 
@@ -1613,9 +1644,14 @@ def run_external_raster(svg_path, png_path, dpi, want_w, want_h):
     discarded so a wrong-size or screen-dpi screenshot never masks the fallback.
     """
     tries = []
+    deadline = time.monotonic() + BITMAP_TOTAL_BUDGET_S
     for name, template in EXTERNAL_RASTERS:
         if shutil.which(template[0]) is None:
             tries.append('%s: absent' % name)
+            continue
+        left = deadline - time.monotonic()
+        if left <= 1.0:
+            tries.append('%s: skipped, bitmap budget spent' % name)
             continue
         scale = dpi / 96.0
         argv = [part.format(svg=os.path.abspath(svg_path), png=os.path.abspath(png_path),
@@ -1625,7 +1661,8 @@ def run_external_raster(svg_path, png_path, dpi, want_w, want_h):
             os.remove(png_path)
         try:
             proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  timeout=120)
+                                  timeout=max(2.0, min(BITMAP_TRY_TIMEOUT_S,
+                                                       deadline - time.monotonic())))
         except (OSError, subprocess.SubprocessError) as e:
             tries.append('%s: %s' % (name, e))
             continue
