@@ -20,9 +20,9 @@
 
 | 文件 | 职责 |
 |---|---|
-| `SKILL.md` | 契约：运行时位置、输入字段与别名、输出字段、统计规则、图面规则、异常处置、最小示例 |
-| `scripts/make_plot.py` | 主链路：解析设计 → 定列 → 样本内聚合 → 配对筛选 → 统计 → 出图 → 回读对账 → 写 `result.json` |
-| `scripts/png_export.py` | 把刚写出的 SVG 逐图元光栅化成 600 dpi PNG（含 `pHYs`、内置 5×7 点阵字体） |
+| `SKILL.md` | 契约：运行时位置、案例契约与输入定位、输入字段与别名、输出字段、统计规则、图面规则、异常处置、最小示例 |
+| `scripts/make_plot.py` | 主链路：读案例契约取 `case_id` → 定位输入 → 解析设计 → 定列 → 样本内聚合 → 配对筛选 → 统计 → 出图 → 回读对账 → 写 `result.json`（并镜像到 `/app/outputs/`） |
+| `scripts/png_export.py` | 回退光栅器：真实转换器都不可用时，把刚写出的 SVG 逐图元渲染成 600 dpi PNG（含 `pHYs`、内置 5×7 点阵字体） |
 | `example/case_mini`、`example/case_log` | 两个自备回归样例：线性+配对+95% CI；对数+非配对+SD |
 
 **主要步骤与判断规则**
@@ -53,7 +53,11 @@
 | 幂等 | 同输入连跑两次 | `figure.svg`/`figure.png`/`caption.txt`/`result.json` 四件逐字节 IDENTICAL |
 | 异常路径 | 缺 CSV / 缺数值列 / 坏 JSON | 退出码 2，仍写 `status:failed` 的 `result.json` 并给 `hints`，不产出空图 |
 | 列映射 | design 用 `columns{...}` 嵌套 + `statistics.log_scale` | 正确命中，`contract_source=declared` |
+| 契约取 id（v1.1.0） | 给一份 `case.json`（`case_id: CASE-XYZ-01`）+ 契约里的 `output_contract` | `result.json.case_id` 逐字为 `CASE-XYZ-01`，`sources.case_id_source=case.json`，产物名按契约映射 |
+| 输入改名（v1.1.0） | 把样例改名成 `measurements.csv` / `params.json` 放在子目录，命令行仍传不存在的 `raw.csv`/`design.json` | 按内容定位到改名后的文件、同目录配对成功，`sources.raw_csv=measurements.csv`、`notes` 记录候选与打分，统计结果与原样例逐位一致 |
+| 无契约时不编造（v1.1.0） | 去掉 `case.json` | `case_id` 回落目录名，且在 `uncertainty` 明写「非权威」，不静默编号 |
+| 位图引擎（v1.1.0） | 在无转换器的本机跑 | 依次探测 7 个真实转换器（absent 逐条记入 `checks.png_exported.detail`）后回退包内光栅器，`evidence.bitmap_engine=builtin`、`bitmap_expected_px=[2008,1526]`，PNG 与 v1.0.0 逐字节一致 |
 
 **与「白板」（不给 Skill、只给 CSV 和设计）相比的差别**：白板常见的三种错法都能在本机上复现——① 把 15 行当 n=15；② 配对时不剔除缺条件的个体；③ 对数口径下用算术均值（1200 与 60000 混算会把中心值拉到 2 万以上，而正确几何均值是 1190）。本 Skill 的产物里，n 由「独立个体去重」算出、配对剔除有计数字段、对数路径强制几何均值，这三处都能在 `result.json` 里逐字段核对，不需要相信文字描述。
 
-**已知会失败或受限的情况**：位图文字用 5×7 点阵且只画大写（非拉丁字符只存在于 SVG）；条件名很长时同一行会挤，需要调大 `width_mm`；n=1 的组无法估散布（会标 partial）；两因素以上交互设计、需要显著性标注的图不在范围内。
+**已知会失败或受限的情况**：环境里没有真实 SVG 转换器时，位图文字由包内 5×7 点阵字体绘制且只画大写（非拉丁字符只存在于 SVG）；条件名很长时同一行会挤，需要调大 `width_mm`；n=1 的组无法估散布（会标 partial）；两因素以上交互设计、需要显著性标注的图不在范围内。
